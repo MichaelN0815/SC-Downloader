@@ -2,7 +2,7 @@
 ># ACHTUNG
 >
 >Scalable hat die Website geändert<br>
->**Bitte auf V2.15.2 aktualisieren**
+>**Bitte auf V2.15.2 oder neuer aktualisieren**
 >
 <br>
 
