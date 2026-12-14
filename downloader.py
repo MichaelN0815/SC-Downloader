@@ -5,7 +5,7 @@ Scalable Capital PDF Downloader
 Multi-Depot-Unterstützung und Download-Historie
 """
 
-__version__ = "2.15.2"
+__version__ = "2.16.0"
 
 import os
 import sys
@@ -44,6 +44,8 @@ PORTFOLIO_ID_PATTERN = re.compile(r"[A-Za-z0-9]+")
 MAILBOX_DIRNAME = "Mailbox"
 PORTFOLIO_NAVIGATION_TIMEOUT = 10000
 LOGIN_TIMEOUT = 90000
+# NEU V2.16: Listeneinträge der Transaktionsliste (aria-labelledby = Zeit-Label)
+TRANSACTION_ROW_SELECTOR = "div[role='button'][aria-labelledby], button[aria-labelledby]"
 
 DEFAULT_CONFIG = {
     'max_transactions': '20',
@@ -59,7 +61,7 @@ DEFAULT_CONFIG = {
     'only_executed': 'True',
     'slow_mo': '100',
     'transaction_types': 'Ausschüttung, Kauf, Verkauf, Sparplan, Steuern',
-    'pdf_button_names': 'Wertpapierabrechnung, Wertpapierereignisse, Vorabpauschale',
+    'pdf_button_names': 'Wertpapierabrechnung, Wertpapierereignisse, Vorabpauschale, Kosteninformation',
     'logout_button': 'Abmelden',
     'page_load_wait': '100',
     'transaction_wait': '300',
@@ -907,6 +909,38 @@ def _launch_context_with_retry(p, settings):
             input("\nDrücke Enter zum Beenden ...")
             sys.exit(1)
 
+# NEU V2.16: weitere PDF-Buttons derselben Transaktion (z.B. Kosteninformation)
+def find_additional_pdf_buttons(page, button_names, primary_btn):
+    """
+    Sucht nach dem ersten gefundenen PDF-Button weitere Buttons derselben Transaktion.
+    Das Panel ist zu diesem Zeitpunkt geladen, daher ohne zusätzliche Wartezeit.
+    Treffer in einem anderen Listeneintrag der Transaktionsliste werden ignoriert
+    (z.B. 'Vorabpauschale' im Text einer Steuer-Transaktion).
+    Liefert Liste von (Button-Name, Locator).
+    """
+    found = []
+    try:
+        primary_handle = primary_btn.element_handle()
+    except Exception:
+        return found
+    for btn_text in button_names:
+        try:
+            for candidate in page.get_by_text(btn_text).all():
+                if not candidate.is_visible():
+                    continue
+                in_other_row = candidate.evaluate(
+                    "(el, a) => { const row = el.closest(a.selector);"
+                    " return !!row && !row.contains(a.primary); }",
+                    {"selector": TRANSACTION_ROW_SELECTOR, "primary": primary_handle})
+                if in_other_row:
+                    continue
+                found.append((btn_text, candidate))
+                print(f"  ✓ PDF-Button gefunden: '{btn_text}'")
+                break
+        except Exception:
+            continue
+    return found
+
 # ==========================================================================================
 #
 # ========================================= START ==========================================
@@ -1074,188 +1108,204 @@ def download_transactions(page, context, settings, DOWNLOAD_DIR, portfolio_name,
                 page.keyboard.press("Escape")
                 continue
 
-            # === NEU V2.06 ==============================================
-            # VORABPAUSCHALE: Spezielles Element klicken
-            # ============================================================
-            is_vorabpauschale = (keyword == "Steuern" and found_button_name == "Vorabpauschale")
+            # NEU V2.16: erster Treffer wie bisher (primär, Dateiname unverändert),
+            # danach weitere PDF-Buttons derselben Transaktion (z.B. Kosteninformation)
+            primary_index = PDF_BUTTON_NAMES.index(found_button_name)
+            pdf_buttons = [(found_button_name, pdf_btn)]
+            pdf_buttons += find_additional_pdf_buttons(page, PDF_BUTTON_NAMES[primary_index + 1:], pdf_btn)
+            primary_meta = {}       # Datum/ISIN des primären PDFs als Fallback für weitere PDFs
+            seen_doc_ids = set()    # dasselbe Dokument über zwei Buttons nicht doppelt verarbeiten
+            stop_requested = False
+
+            for button_index, (found_button_name, pdf_btn) in enumerate(pdf_buttons):
+                is_primary = (button_index == 0)
+
+                # === NEU V2.06 ==============================================
+                # VORABPAUSCHALE: Spezielles Element klicken
+                # ============================================================
+                is_vorabpauschale = (keyword == "Steuern" and found_button_name == "Vorabpauschale")
             
-            if is_vorabpauschale:
-                print("  -> Vorabpauschale erkannt, verwende speziellen Selektor...")
-                try:
-                    # Spezial-Element für Vorabpauschale finden
-                    vp_element = page.locator('[data-testid="value-Vorabpauschale"]').first
-                    vp_element.wait_for(state="visible", timeout=2000)
+                if is_vorabpauschale:
+                    print("  -> Vorabpauschale erkannt, verwende speziellen Selektor...")
+                    try:
+                        # Spezial-Element für Vorabpauschale finden
+                        vp_element = page.locator('[data-testid="value-Vorabpauschale"]').first
+                        vp_element.wait_for(state="visible", timeout=2000)
                     
-                    # PDF-Tab öffnen
-                    with context.expect_page(timeout=settings['pdf_tab_timeout']) as new_page_info:
-                        vp_element.click(timeout=settings['pdf_button_timeout'])
-                    new_tab = new_page_info.value
-                    pdf_url = new_tab.url
-                    print(f"  ✓ PDF-URL aus Tab: {pdf_url[:60]}...")
-                    new_tab.close()
-                except Exception as e:
-                    print(f"  ✗ Vorabpauschale-Element nicht gefunden: {e}")
-                    try:
-                        page.keyboard.press("Escape")
-                    except:
-                        pass
-                    continue
+                        # PDF-Tab öffnen
+                        with context.expect_page(timeout=settings['pdf_tab_timeout']) as new_page_info:
+                            vp_element.click(timeout=settings['pdf_button_timeout'])
+                        new_tab = new_page_info.value
+                        pdf_url = new_tab.url
+                        print(f"  ✓ PDF-URL aus Tab: {pdf_url[:60]}...")
+                        new_tab.close()
+                    except Exception as e:
+                        print(f"  ✗ Vorabpauschale-Element nicht gefunden: {e}")
+                        continue
             
-            # ============================================================
-            # STANDARD: Normaler PDF-Button
-            # ============================================================
-            else:
-                pdf_url = None
-                try:
-                    print(f"  -> Öffne PDF-Tab...")
-                    with context.expect_page(timeout=settings['pdf_tab_timeout']) as new_page_info:
-                        pdf_btn.click(timeout=settings['pdf_button_timeout'])
-                    new_tab = new_page_info.value
-                    pdf_url = new_tab.url
-                    print(f"  ✓ PDF-URL aus Tab: {pdf_url[:60]}...")
-                    new_tab.close()
-                except Exception as e:
-                    print(f"  ✗ PDF-Tab konnte nicht geöffnet werden: {e}")
-                    try:
-                        page.keyboard.press("Escape")
-                    except:
-                        pass
-                    continue
-            
-            # ============================================================
-            # AB HIER: Gemeinsame Logik für alle PDFs
-            # ============================================================
-            
-            # Dateiname erstellen
-            url_without_params = pdf_url.split("?")[0] if pdf_url else ""
-            
-            # Vorabpauschale: Spezielle Namenslogik
-            if is_vorabpauschale:
-                vp_text = full_text
-                if vp_text.startswith("Steuern "):
-                    vp_text = vp_text[8:].strip()
-                
-                isin_match = re.search(r'\(([A-Z]{2}[A-Z0-9]{10})\)', vp_text)
-                isin_str = isin_match.group(1) if isin_match else "UNKNOWN"
-                identifier_str = convert_isin_to_wkn(isin_str, WKN_MAPPING)
-                
-                wp_name = re.sub(r'\(.*?\)', '', vp_text)
-                wp_name = wp_name.replace("Vorabpauschale:", "").strip()
-                wp_name_clean = "_".join(wp_name.split())
-                wp_name_clean = re.sub(r'[^\w\s-]', '_', wp_name_clean)
-                
-                # Original-Dateiname vom Server holen
-                original_name = filename_from_url(url_without_params)
-                if original_name:
-                    # Original-Name ohne .pdf Extension
-                    original_base = original_name.rsplit('.pdf', 1)[0] if original_name.endswith('.pdf') else original_name
-                    final_file_name = f"{original_base}-{identifier_str}-{wp_name_clean}.pdf"
+                # ============================================================
+                # STANDARD: Normaler PDF-Button
+                # ============================================================
                 else:
-                    # Fallback falls kein Original-Name verfügbar
-                    current_year = datetime.now().year
-                    date_str = f"{current_year}-01-02"
-                    final_file_name = f"{date_str}-Vorabpauschale-{identifier_str}-{wp_name_clean}.pdf"
-            
-            
-            # Standard: Normale Namenslogik
-            else:
-                match = re.search(r'(\d{4}-\d{2}-\d{2})-.+?-([A-Z]{2}[A-Z0-9]{10})', url_without_params)
-                date_str = match.group(1) if match else datetime.now().strftime("%Y-%m-%d")
-                isin_str = match.group(2) if match else "UNKNOWN"
-                
-                if not match:
-                    print(f"  ⚠ Konnte Datum/ISIN nicht aus URL parsen: {url_without_params}")
-
-                wp_name = re.sub(r'\(.*?\)', '', full_text)
-                # V2.10.5 Tausenderbeträge korrekt behandeln
-                full_text_norm = re.sub(r'(?<=\d)\.(?=\d)', '', full_text)
-                betrag_m = re.findall(r'-?\d+,\d{2}', full_text_norm)
-                betrag = betrag_m[-1].replace(',', '_') if betrag_m else "0_00"
-                pattern2 = r'-?\d+[\.,]\d{2}.*$'
-                wp_name = re.sub(pattern2, '', wp_name).strip()
-                if wp_name.startswith(keyword): 
-                    wp_name = wp_name[len(keyword):].strip()
-                wp_name_clean = "_".join(wp_name.replace("€", "").replace(",", "-").replace(":", "").replace("/", "-").split())
-                
-                identifier_str = convert_isin_to_wkn(isin_str, WKN_MAPPING)
-                final_file_name = f"{date_str}-{keyword[:4]}-{identifier_str}-{wp_name_clean}-{betrag}.pdf"
-            
-            # NEU V2.07 Dateinamen bereinigen
-            final_file_name = sanitize_filename(final_file_name)
-            
-            # Optional: Original-Dateiname verwenden (NICHT bei Vorabpauschale!)
-            if settings['use_original_filename'] and not is_vorabpauschale:
-                original_name = filename_from_url(url_without_params)
-                if original_name:
-                    final_file_name = original_name
-
-            final_file_name = append_portfolio_name(final_file_name, portfolio_name, settings['use_original_filename'])
-            doc_id = document_id_from_url(pdf_url)
-            if not history.contains('Transaction', doc_id):
-                validate_download_filename(final_file_name)
-            target_path = os.path.join(DOWNLOAD_DIR, final_file_name)
-
-            # V2.15: Dokument-ID hat Vorrang; alte Dateinamen nur bei Migration/Fallback.
-            if history.contains('Transaction', doc_id) or history.legacy_duplicate('Transaction', doc_id, target_path):
-                history.record('Transaction', doc_id, target_path)
-                print(f"  -> ✓ Bereits vorhanden: {final_file_name}")
-                skipped += 1
-                if settings['stop_at_first_duplicate']:
-                    print("  -> [STOP] Breche ab (Duplikat gefunden).")
+                    pdf_url = None
                     try:
-                        page.keyboard.press("Escape")
-                    except Exception:
-                        pass
-                    break
-                try:
-                    page.keyboard.press("Escape")
-                except Exception:
-                    pass
-                continue
-
-            if os.path.lexists(target_path):
-                final_file_name = available_filename(DOWNLOAD_DIR, final_file_name)
-                target_path = os.path.join(DOWNLOAD_DIR, final_file_name)
-                print(f"  -> Gleichnamiges Dokument, speichere als: {final_file_name}")
-
-            # PDF herunterladen
-            try:
-                print("  -> Lade PDF herunter...")
-                response = page.request.get(pdf_url)
-
-                if response.status != 200:
-                    print(f"  ✗ HTTP-Fehler: Status {response.status}")
-                    page.keyboard.press("Escape")
-                    continue
-
-                content_type = response.headers.get('content-type', '').lower()
-                if 'pdf' not in content_type:
-                    print(f"  ⚠ Warnung: Content-Type ist kein PDF: {content_type}")
-
-                pdf_bytes = response.body()
-
-                if pdf_bytes[:4] != b'%PDF':
-                    print("  ✗ Fehler: Keine gültige PDF-Datei")
-                    page.keyboard.press("Escape")
-                    continue
-
-                with open(target_path, "wb") as f:
-                    f.write(pdf_bytes)
-
-                file_size = len(pdf_bytes) / 1024
-                print(f"  -> ✓ Gespeichert: {final_file_name} ({file_size:.1f} KB)")
-                downloaded += 1
-                history.record('Transaction', doc_id, target_path)
-
-            except Exception as e:
-                print(f"  ✗ Download fehlgeschlagen: {e}")
+                        print(f"  -> Öffne PDF-Tab...")
+                        with context.expect_page(timeout=settings['pdf_tab_timeout']) as new_page_info:
+                            pdf_btn.click(timeout=settings['pdf_button_timeout'])
+                        new_tab = new_page_info.value
+                        pdf_url = new_tab.url
+                        print(f"  ✓ PDF-URL aus Tab: {pdf_url[:60]}...")
+                        new_tab.close()
+                    except Exception as e:
+                        print(f"  ✗ PDF-Tab konnte nicht geöffnet werden: {e}")
+                        continue
             
+                # ============================================================
+                # AB HIER: Gemeinsame Logik für alle PDFs
+                # ============================================================
+            
+                # Dateiname erstellen
+                url_without_params = pdf_url.split("?")[0] if pdf_url else ""
+            
+                # Vorabpauschale: Spezielle Namenslogik
+                if is_vorabpauschale:
+                    vp_text = full_text
+                    if vp_text.startswith("Steuern "):
+                        vp_text = vp_text[8:].strip()
+                
+                    isin_match = re.search(r'\(([A-Z]{2}[A-Z0-9]{10})\)', vp_text)
+                    isin_str = isin_match.group(1) if isin_match else "UNKNOWN"
+                    identifier_str = convert_isin_to_wkn(isin_str, WKN_MAPPING)
+                
+                    wp_name = re.sub(r'\(.*?\)', '', vp_text)
+                    wp_name = wp_name.replace("Vorabpauschale:", "").strip()
+                    wp_name_clean = "_".join(wp_name.split())
+                    wp_name_clean = re.sub(r'[^\w\s-]', '_', wp_name_clean)
+                
+                    # Original-Dateiname vom Server holen
+                    original_name = filename_from_url(url_without_params)
+                    if original_name:
+                        # Original-Name ohne .pdf Extension
+                        original_base = original_name.rsplit('.pdf', 1)[0] if original_name.endswith('.pdf') else original_name
+                        final_file_name = f"{original_base}-{identifier_str}-{wp_name_clean}.pdf"
+                    else:
+                        # Fallback falls kein Original-Name verfügbar
+                        current_year = datetime.now().year
+                        date_str = f"{current_year}-01-02"
+                        final_file_name = f"{date_str}-Vorabpauschale-{identifier_str}-{wp_name_clean}.pdf"
+            
+            
+                # Standard: Normale Namenslogik
+                else:
+                    match = re.search(r'(\d{4}-\d{2}-\d{2})-.+?-([A-Z]{2}[A-Z0-9]{10})', url_without_params)
+                    date_str = match.group(1) if match else datetime.now().strftime("%Y-%m-%d")
+                    isin_str = match.group(2) if match else "UNKNOWN"
+
+                    if match and is_primary:
+                        primary_meta['date'], primary_meta['isin'] = date_str, isin_str
+                    elif not match and not is_primary and primary_meta:
+                        # NEU V2.16: weiteres PDF ohne Datum/ISIN in der URL -> Werte des primären PDFs
+                        date_str, isin_str = primary_meta['date'], primary_meta['isin']
+                    elif not match:
+                        print(f"  ⚠ Konnte Datum/ISIN nicht aus URL parsen: {url_without_params}")
+
+                    wp_name = re.sub(r'\(.*?\)', '', full_text)
+                    # V2.10.5 Tausenderbeträge korrekt behandeln
+                    full_text_norm = re.sub(r'(?<=\d)\.(?=\d)', '', full_text)
+                    betrag_m = re.findall(r'-?\d+,\d{2}', full_text_norm)
+                    betrag = betrag_m[-1].replace(',', '_') if betrag_m else "0_00"
+                    pattern2 = r'-?\d+[\.,]\d{2}.*$'
+                    wp_name = re.sub(pattern2, '', wp_name).strip()
+                    if wp_name.startswith(keyword): 
+                        wp_name = wp_name[len(keyword):].strip()
+                    wp_name_clean = "_".join(wp_name.replace("€", "").replace(",", "-").replace(":", "").replace("/", "-").split())
+                
+                    identifier_str = convert_isin_to_wkn(isin_str, WKN_MAPPING)
+                    final_file_name = f"{date_str}-{keyword[:4]}-{identifier_str}-{wp_name_clean}-{betrag}.pdf"
+            
+                # NEU V2.16 weitere PDFs erhalten den Button-Namen als Zusatz
+                if not is_primary:
+                    base, ext = os.path.splitext(final_file_name)
+                    final_file_name = f"{base}-{found_button_name}{ext}"
+
+                # NEU V2.07 Dateinamen bereinigen
+                final_file_name = sanitize_filename(final_file_name)
+            
+                # Optional: Original-Dateiname verwenden (NICHT bei Vorabpauschale!)
+                if settings['use_original_filename'] and not is_vorabpauschale:
+                    original_name = filename_from_url(url_without_params)
+                    if original_name:
+                        final_file_name = original_name
+
+                final_file_name = append_portfolio_name(final_file_name, portfolio_name, settings['use_original_filename'])
+                doc_id = document_id_from_url(pdf_url)
+                if doc_id and doc_id in seen_doc_ids:
+                    print(f"  -> '{found_button_name}' ist dasselbe Dokument, übersprungen")
+                    continue
+                if doc_id:
+                    seen_doc_ids.add(doc_id)
+                if not history.contains('Transaction', doc_id):
+                    validate_download_filename(final_file_name)
+                target_path = os.path.join(DOWNLOAD_DIR, final_file_name)
+
+                # V2.15: Dokument-ID hat Vorrang; alte Dateinamen nur bei Migration/Fallback.
+                if history.contains('Transaction', doc_id) or history.legacy_duplicate('Transaction', doc_id, target_path):
+                    history.record('Transaction', doc_id, target_path)
+                    print(f"  -> ✓ Bereits vorhanden: {final_file_name}")
+                    # V2.16: Zähler und Stop-Logik nur für das primäre PDF (Transaktions-Semantik)
+                    if is_primary:
+                        skipped += 1
+                        if settings['stop_at_first_duplicate']:
+                            print("  -> [STOP] Breche ab (Duplikat gefunden).")
+                            stop_requested = True
+                            break
+                    continue
+
+                if os.path.lexists(target_path):
+                    final_file_name = available_filename(DOWNLOAD_DIR, final_file_name)
+                    target_path = os.path.join(DOWNLOAD_DIR, final_file_name)
+                    print(f"  -> Gleichnamiges Dokument, speichere als: {final_file_name}")
+
+                # PDF herunterladen
+                try:
+                    print("  -> Lade PDF herunter...")
+                    response = page.request.get(pdf_url)
+
+                    if response.status != 200:
+                        print(f"  ✗ HTTP-Fehler: Status {response.status}")
+                        continue
+
+                    content_type = response.headers.get('content-type', '').lower()
+                    if 'pdf' not in content_type:
+                        print(f"  ⚠ Warnung: Content-Type ist kein PDF: {content_type}")
+
+                    pdf_bytes = response.body()
+
+                    if pdf_bytes[:4] != b'%PDF':
+                        print("  ✗ Fehler: Keine gültige PDF-Datei")
+                        continue
+
+                    with open(target_path, "wb") as f:
+                        f.write(pdf_bytes)
+
+                    file_size = len(pdf_bytes) / 1024
+                    print(f"  -> ✓ Gespeichert: {final_file_name} ({file_size:.1f} KB)")
+                    if is_primary:
+                        downloaded += 1
+                    history.record('Transaction', doc_id, target_path)
+
+                except Exception as e:
+                    print(f"  ✗ Download fehlgeschlagen: {e}")
+
             try:
                 page.keyboard.press("Escape")
                 time.sleep(0.1)
             except Exception as e:
                 print(f"  ⚠ Escape fehlgeschlagen: {e}")
-                
+
+            if stop_requested:
+                break
+
         except Exception as e: 
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             wp_extract = re.sub(r'\(.*?\)', '', full_text)
