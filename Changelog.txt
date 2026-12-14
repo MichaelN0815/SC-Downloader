@@ -48,3 +48,7 @@ V2.15.1 wait for portfolio navigation and retry once on failure
 V2.15.2 retry authentication once on unexpected login redirect during navigation
         stop navigation after browser closure; omit login query parameters from URL diagnostics
         recommend tested Playwright 1.62.0 in script mode; EXE build update pending
+
+V2.16.0 download all configured PDF buttons of a transaction (e.g. Kosteninformation)
+        additional PDFs get the button name appended to the filename
+        default INI entry pdf_button_names extended by Kosteninformation
